@@ -74,6 +74,7 @@ interface ExportBlocksResponse {
 }
 
 export interface ListBlocksResponse {
+  projectPath?: string;
   plc: string;
   blocks: RemoteMeta[];
 }
@@ -287,8 +288,13 @@ export async function pushBlocks(
       return file;
     });
 
-    const pushResponse = await bridge.request<PushResponse>('push', { files, save: true });
-    summary.saveError = pushResponse.saveError;
+    const pushResponse = await bridge.request<PushResponse>('push', { files, save: true, projectPath: manifest.projectPath, plc: manifest.plc });
+    if (!pushResponse.saved || pushResponse.saveError || pushResponse.results.length !== files.length ||
+        pushResponse.results.some(r => !r.ok)) {
+      summary.saveError = pushResponse.saveError ?? '导入或保存未完成';
+      summary.failed.push(...pushResponse.results.filter(r => !r.ok).map(r => r.name + ': ' + r.error));
+      return summary;
+    }
 
     let freshMeta: Map<string, RemoteMeta> | undefined;
     if (pushResponse.results.some((r) => r.ok)) {

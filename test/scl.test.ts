@@ -292,3 +292,33 @@ END_ORGANIZATION_BLOCK
     assert.ok(findings.some((f) => f.rule === 'cross-ob-shared-write'));
   });
 });
+
+test('并联支路的第二个触点影响逻辑和程序段比较', () => {
+  const xml = fs.readFileSync(path.resolve(__dirname, '..', 'docs/examples/lad-demo-fc.xml'), 'utf8');
+  const modified = xml.replace('<Component Name="Bypass" />', '<Component Name="Stop" />');
+  withWorkspace({ 'blocks/a.xml': xml, 'blocks/b.xml': modified }, (root) => {
+    const diff = compareBlockFiles(root, 'blocks/a.xml', 'blocks/b.xml');
+    assert.equal(diff.summary.networksChanged, 1);
+    assert.equal(diff.networkRows[1].status, 'changed');
+    assert.match(diff.networkRows[1].leftLines[0], /#Start.* OR .*#Bypass/);
+    assert.match(diff.networkRows[1].rightLines[0], /#Start.* OR .*#Stop/);
+  });
+});
+
+test('SCL 中文变量、混合标识符及带引号的状态变量', () => {
+  for (const name of ['步骤', '工位2_步骤A', '"步骤"']) {
+    const p = parseScl(`FUNCTION_BLOCK "FB"
+VAR
+  ${name} : Int;
+END_VAR
+BEGIN
+  CASE #${name} OF
+    0: #${name} := 10;
+    10: #${name} := 0;
+  END_CASE;
+END_FUNCTION_BLOCK`);
+    assert.equal(p.members[0]?.name, name.replaceAll('"', ''));
+    const [machine] = extractStateMachinesFromTokens(p.bodyTokens, 'FB', 'FB.scl');
+    assert.equal(machine.transitions.length, 2);
+  }
+});

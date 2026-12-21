@@ -1195,56 +1195,44 @@ namespace TiaAutomation.Bridge
             foreach (var device in EnumerateProjectDevices())
             {
                 var deviceName = device.Name;
+                var localPlc = FindPlcSoftwareName(device.DeviceItems);
                 foreach (DeviceItem item in device.DeviceItems)
                 {
-                    CollectIoAddresses(deviceName, item, new List<string> { deviceName }, ranges);
+                    CollectIoAddresses(deviceName, localPlc, item, new List<string> { deviceName }, ranges);
                 }
             }
 
             return new Dictionary<string, object> { { "ranges", ranges } };
         }
 
-        private void CollectIoAddresses(string deviceName, DeviceItem item, List<string> path, List<Dictionary<string, object>> output)
+        private void CollectIoAddresses(string deviceName, string localPlc, DeviceItem item, List<string> path, List<Dictionary<string, object>> output)
         {
             var currentPath = new List<string>(path) { CatalogText(CatalogProp(item, "Name")) };
-            try
+            foreach (Address address in item.Addresses)
             {
-                var addresses = CatalogProp(item, "Addresses");
-                if (addresses != null)
+                // Distributed modules share their CPU's address space, not the station name.
+                var controllers = new HashSet<string>();
+                foreach (AddressController controller in address.AddressControllers)
                 {
-                    foreach (var address in CatalogItems(addresses))
-                    {
-                        var ioType = CatalogStr(address, "IoType");
-                        var start = CatalogInt(address, "StartAddress");
-                        var length = CatalogInt(address, "Length");
-                        if (start == null || length == null)
-                        {
-                            continue;
-                        }
-
-                        output.Add(new Dictionary<string, object>
-                        {
-                            { "device", deviceName },
-                            { "devicePath", new List<string>(currentPath) },
-                            { "itemName", CatalogText(CatalogProp(item, "Name")) },
-                            { "slot", CatalogInt(item, "PositionNumber") },
-                            { "orderNumber", CatalogAttribute(item, "OrderNumber") },
-                            { "typeName", CatalogAttribute(item, "TypeName") },
-                            { "ioType", ioType },
-                            { "startByte", start.Value },
-                            { "lengthBits", length.Value }
-                        });
-                    }
+                    var software = controller.OwnedBy?.GetService<SoftwareContainer>()?.Software as PlcSoftware;
+                    if (software != null) controllers.Add(software.Name);
                 }
-            }
-            catch
-            {
-                // Items whose addresses cannot be read are skipped.
+                if (controllers.Count == 0 && localPlc != null) controllers.Add(localPlc);
+                output.Add(new Dictionary<string, object>
+                {
+                    { "device", deviceName }, { "controllers", controllers.ToArray() },
+                    { "devicePath", currentPath }, { "itemName", item.Name },
+                    { "slot", CatalogInt(item, "PositionNumber") },
+                    { "orderNumber", CatalogAttribute(item, "OrderNumber") },
+                    { "typeName", CatalogAttribute(item, "TypeName") },
+                    { "ioType", address.IoType.ToString() },
+                    { "startByte", address.StartAddress }, { "lengthBits", address.Length }
+                });
             }
 
             foreach (DeviceItem child in item.DeviceItems)
             {
-                CollectIoAddresses(deviceName, child, currentPath, output);
+                CollectIoAddresses(deviceName, localPlc, child, currentPath, output);
             }
         }
 

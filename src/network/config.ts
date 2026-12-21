@@ -1529,3 +1529,11 @@ function findMatchingTransferArea(
   );
   return byPositionAny;
 }
+
+export function checkNetworkTarget(config: NetworkConfigFile, snapshot: NetworkSnapshot, project: string): string | undefined {
+  if (!project || project !== config.projectPath || project !== snapshot.projectPath) {
+    return '网络组态与当前工程不匹配，请重新从博途读取';
+  }
+  if (snapshotDigest(snapshot) !== config.tiaDigest) return '网络组态基线已变化，请重新从博途读取';
+  return undefined;
+}

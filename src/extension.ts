@@ -23,7 +23,7 @@ import {
   reportReferenceAnalysis,
 } from './analysis/reports';
 import { analyzeLibraryCandidates, buildLibraryPackage } from './analysis/library';
-import { buildIoList, HardwareRange, IoTag, toCsv } from './ioList';
+import { buildIoList, selectHardware, HardwareRange, IoTag, toCsv } from './ioList';
 import { ProjectObjects } from './projectObjects';
 import { describePlanFile, PreflightResult, PushPlan, runPreflight } from './preflight';
 import { pushWithApproval, readUnsettled, settleUnsettled } from './pushWorkflow';
@@ -38,8 +38,9 @@ import {
   applyEditAction,
   createConfigFromSnapshot,
   diffNetworkConfig,
+  digestValue,
+  checkNetworkTarget,
   parseConfigText,
-  snapshotDigest,
 } from './network/config';
 import { NetworkPanel } from './network/panel';
 import {
@@ -729,19 +730,41 @@ export function activate(context: vscode.ExtensionContext): void {
     updateStatusBar();
 
     try {
-      const result = await getBridge().request<{
+      const client = getBridge();
+      const processes = await client.request<Array<{ id: number; projectPath?: string }>>('listProcesses');
+      if (!processes.length) throw new Error('请先打开博途工程');
+      const process = processes.length === 1 ? processes[0] : (await vscode.window.showQuickPick(
+        processes.map(p => ({ label: p.projectPath || '未显示工程路径', description: 'PID ' + p.id, process: p })),
+        { placeHolder: '选择博途实例' }
+      ))?.process;
+      if (!process) return await disconnect();
+      const projects = await client.request<string[]>('attach', { processId: process.id });
+      if (!projects.length) throw new Error('所选博途实例没有打开工程');
+      const projectPath = projects.length === 1 ? projects[0] : await vscode.window.showQuickPick(projects, { placeHolder: '选择工程' });
+      if (!projectPath) return await disconnect();
+      const result = await client.request<{
         projectPath: string;
         plcs: string[];
         selectedPlc: string;
-      }>('connect');
+      }>('connect', { projectPath });
 
       availablePlcs = result.plcs;
+      if (result.plcs.length > 1) {
+        const plc = await vscode.window.showQuickPick(result.plcs, { placeHolder: '选择 PLC' });
+        if (!plc) return await disconnect();
+        await client.request('selectPlc', { plcName: plc });
+        result.selectedPlc = plc;
+      }
       selectedPlc = result.selectedPlc;
       currentProjectPath = result.projectPath;
 
       const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (root) {
         const manifest = readManifest(root);
+        if ((manifest.projectPath && manifest.projectPath !== result.projectPath) ||
+            (manifest.plc && manifest.plc !== selectedPlc)) {
+          manifest.blocks = {};
+        }
         manifest.projectPath = result.projectPath;
         manifest.plc = selectedPlc;
         writeManifest(root, manifest);
@@ -767,6 +790,7 @@ export function activate(context: vscode.ExtensionContext): void {
         `已连接博途项目，PLC: ${selectedPlc}（${remoteBlocks.length} 个程序块）`
       );
     } catch (error) {
+      bridge?.stop();
       state = 'error';
       lastError = formatError(error);
       remoteBlocks = [];
@@ -938,7 +962,11 @@ export function activate(context: vscode.ExtensionContext): void {
           return approvePushPlan(plan, preflight);
         },
       });
-      writeManifest(root, manifest);
+      if (currentProjectPath !== manifest.projectPath || selectedPlc !== manifest.plc) {
+        vscode.window.showWarningMessage('连接目标已变化，未更新同步清单，请核对目标工程');
+        return false;
+      }
+      if (result.status === 'done') writeManifest(root, manifest);
       if (result.plan) {
         log(`[push] planHash=${result.plan.planHash} requestId=${result.requestId ?? '（未派发）'}`);
       }
@@ -951,6 +979,13 @@ export function activate(context: vscode.ExtensionContext): void {
       await safeRefreshRemoteBlocks();
       refreshWorkspaceDiagnostics();
       const reasons = result.reasons ?? [];
+      if (result.status === 'partial' || result.status === 'failed') {
+        const errors = [...result.summary.failed, ...(result.readbackFailed ?? [])];
+        if (result.summary.saveError) errors.push('未确认保存：' + result.summary.saveError);
+        errors.forEach(reason => log('[push] ' + reason));
+        vscode.window.showErrorMessage('推送未完成，未更新同步清单。' + (errors[0] ?? '请检查输出面板'));
+        return false;
+      }
       switch (result.status) {
         case 'blocked': {
           reasons.forEach((reason) => log(`[push] 预检阻止: ${reason}`));
@@ -982,20 +1017,9 @@ export function activate(context: vscode.ExtensionContext): void {
             `推送结果未知（请求 ${result.requestId ?? '?'}）。不会自动重试；请使用「TIA Automation: 核对未确认写入」确认 TIA 侧实际状态。`
           );
           return false;
-        case 'done': {
-          const readback = result.readbackFailed && result.readbackFailed.length > 0
-            ? `（读回提示：${result.readbackFailed.join('；')}）`
-            : '';
-          vscode.window.showInformationMessage(
-            `推送完成：写入并读回验证 ${result.summary.pushed} 个块，项目已保存${readback}`
-          );
+        case 'done':
+          vscode.window.showInformationMessage(`项目已保存，已核对 ${result.summary.pushed} 个块的导出内容`);
           return true;
-        }
-        default:
-          vscode.window.showWarningMessage(
-            `推送部分完成：成功 ${result.summary.pushed}，失败 ${result.summary.failed.length}（详情见输出面板/审计日志）`
-          );
-          return false;
       }
     } catch (error) {
       log(`[push] 失败: ${formatError(error)}`);
@@ -1012,7 +1036,7 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       output.show(true);
       log('[compile] 开始编译…');
-      const result = await getBridge().request<CompileResult>('compile');
+      const result = await getBridge().request<CompileResult>('compile', { projectPath: currentProjectPath, plc: selectedPlc });
       const manifest = readManifest(root);
       applyCompileResult(root, manifest, result, diagnostics, log);
       const message =
@@ -1024,8 +1048,13 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       await safeRefreshRemoteBlocks();
 
+      if (result.saveError) {
+        vscode.window.showErrorMessage(message + '，项目保存失败：' + result.saveError);
+        return false;
+      }
       if (result.errorCount > 0 || /error/i.test(result.state)) {
         vscode.window.showErrorMessage(message);
+        return false;
       } else if (result.warningCount > 0 || /warning/i.test(result.state)) {
         vscode.window.showWarningMessage(message);
       } else {
@@ -1148,8 +1177,9 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const syncAndCompile = async (): Promise<void> => {
-    await push();
-    if (state === 'connected') {
+    const target = currentProjectPath;
+    const plc = selectedPlc;
+    if (await push() && state === 'connected' && currentProjectPath === target && selectedPlc === plc) {
       await compile();
     }
   };
@@ -1296,116 +1326,64 @@ export function activate(context: vscode.ExtensionContext): void {
     networkPanel.show(config, target, { notice: undefined, warning: undefined, busy: undefined });
   };
 
-  const syncNetworkToTia = async (root: string, manual = false): Promise<void> => {
-    if (state !== 'connected') {
-      const message = '未连接博途，改动仅保存在 network.json，尚未同步到博途';
-      if (manual) {
-        vscode.window.showWarningMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        const local = readLocalNetworkConfig(root);
-        if (local.config) {
-          networkPanel.update(local.config, {
-            notice: manual ? undefined : message,
-            warning: manual ? message : undefined,
-            busy: undefined,
-          });
-        }
-      }
-      return;
-    }
+  const syncNetworkToTia = async (root: string): Promise<void> => {
+    const warn = (warning: string) => {
+      log('[network] ' + warning);
+      networkPanel.setState({ warning, busy: undefined, notice: undefined });
+      vscode.window.showWarningMessage(warning);
+    };
+    if (state !== 'connected') return warn('请先连接博途，再同步本地组态');
     const local = readLocalNetworkConfig(root);
-    if (!local.config) {
-      const message = local.error ?? 'network.json 无效';
-      log(`[network] 同步失败: ${message}`);
-      if (manual) {
-        vscode.window.showErrorMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        networkPanel.setState({ busy: undefined, warning: message });
-      }
-      return;
-    }
     const config = local.config;
-    if (!config.tiaDigest) {
-      const message = 'network.json 缺少基线摘要，请先执行「从博途读取」';
-      log(`[network] ${message}`);
-      if (manual) {
-        vscode.window.showWarningMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        networkPanel.update(config, { warning: message, busy: undefined });
-      }
-      return;
-    }
+    if (!config) return warn(local.error ?? 'network.json 无效');
+    const projectPath = currentProjectPath;
+    const client = getBridge();
+    const checkTarget = (current: NetworkSnapshot) => checkNetworkTarget(config, current, projectPath);
     let snapshot: NetworkSnapshot;
     try {
       snapshot = await fetchNetworkSnapshot();
     } catch (error) {
-      const message = `读取博途当前网络组态失败: ${formatError(error)}`;
-      log(`[network] ${message}`);
-      if (manual) {
-        vscode.window.showErrorMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        networkPanel.update(config, { warning: message, busy: undefined });
-      }
-      return;
+      return warn('读取博途网络组态失败，' + formatError(error));
     }
-    const currentDigest = snapshotDigest(snapshot);
-    if (currentDigest !== config.tiaDigest) {
-      const message =
-        '博途网络组态自上次读取后已发生变化，已拒绝同步。请先执行「从博途读取」重新生成 network.json。';
-      log(`[network] 基线不一致: json=${config.tiaDigest} tia=${currentDigest}`);
-      if (manual) {
-        vscode.window.showWarningMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        networkPanel.update(config, { warning: message, busy: undefined });
-      }
-      return;
-    }
+    const problem = checkTarget(snapshot);
+    if (problem) return warn(problem);
     const plan = diffNetworkConfig(config, snapshot);
-    if (plan.errors.length > 0) {
-      const message = `网络组态存在 ${plan.errors.length} 个问题，无法同步：${plan.errors.slice(0, 5).join('；')}`;
-      log(`[network] ${message}`);
-      if (manual) {
-        vscode.window.showErrorMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        networkPanel.update(config, { warning: plan.errors.join('；'), busy: undefined });
-      }
+    if (plan.errors.length) return warn(plan.errors.slice(0, 5).join('，'));
+    if (!plan.items.length) {
+      const notice = '已与博途同步，没有需要应用的变更';
+      networkPanel.setState({ notice, warning: undefined, busy: undefined });
+      vscode.window.showInformationMessage(notice);
       return;
     }
-    if (plan.items.length === 0) {
-      if (networkPanel.isOpen) {
-        networkPanel.update(config, {
-          notice: manual ? '已与博途同步（无变更）' : '已与博途同步',
-          warning: undefined,
-          busy: undefined,
-        });
-      }
-      if (manual) {
-        vscode.window.showInformationMessage('已与博途同步，没有需要应用的变更');
-      }
-      return;
-    }
+    const operations = plan.items.map(item => item.operation);
+    const planHash = digestValue({ projectPath, config, operations });
     const detail = plan.items.map((item, index) => `${index + 1}. ${item.description}`).join('\n');
-    log(`[network] 实时同步 ${plan.items.length} 项变更:\n${detail}`);
-    if (networkPanel.isOpen) {
-      networkPanel.setState({
-        busy: `正在实时同步 ${plan.items.length} 项变更到博途…`,
-        warning: undefined,
-        notice: undefined,
-      });
+    const choice = await vscode.window.showWarningMessage('将网络组态写入博途并保存工程？', {
+      modal: true, detail: [projectPath, detail].join('\n'),
+    }, '批准并同步');
+    const approved = choice === '批准并同步';
+    appendAudit(root, { tool: 'network', action: 'approval', planHash, decision: approved ? 'approved' : 'denied' });
+    if (!approved) {
+      networkPanel.setState({ notice: '已取消同步，本地改动已保留', busy: undefined });
+      return;
     }
+    let dispatched = false;
     try {
-      const response = await getBridge().request<{
+      const fresh = await fetchNetworkSnapshot();
+      const latest = readLocalNetworkConfig(root).config;
+      if (client !== bridge || state !== 'connected' || currentProjectPath !== projectPath ||
+          checkTarget(fresh) || !latest || digestValue(latest) !== digestValue(config)) {
+        throw new Error('工程或组态在确认期间已变化，请检查后重新同步');
+      }
+      networkPanel.setState({ busy: '正在写入博途…', notice: undefined, warning: undefined });
+      appendAudit(root, { tool: 'network', action: 'start', planHash });
+      dispatched = true;
+      const response = await client.request<{
         results: Array<{ type: string; ok: boolean; error?: string }>;
         saved: boolean;
         saveError?: string;
         snapshot?: NetworkSnapshot;
-      }>('applyNetworkPlan', { operations: plan.items.map((item) => item.operation) });
+      }>('applyNetworkPlan', { operations, projectPath });
       const results = response.results ?? [];
       let succeeded = 0;
       results.forEach((result, index) => {
@@ -1416,54 +1394,32 @@ export function activate(context: vscode.ExtensionContext): void {
           log(`[network] ✗ ${plan.items[index]?.description ?? result.type}: ${result.error ?? '未知错误'}`);
         }
       });
-      const allOk = results.length === plan.items.length && results.every((result) => result.ok);
-      let updated: NetworkConfigFile = config;
-      if (response.snapshot) {
-        if (allOk && response.saved && !response.saveError) {
-          updated = createConfigFromSnapshot(response.snapshot, config.projectPath ?? currentProjectPath ?? root);
-        } else {
-          updated = { ...config, tiaDigest: snapshotDigest(response.snapshot) };
-        }
+      const failures = results.filter(r => !r.ok).map(r => r.error || r.type);
+      const applied = succeeded === operations.length && results.length === operations.length &&
+        response.saved && !response.saveError;
+      const snapshot = response.snapshot;
+      const remaining = snapshot && diffNetworkConfig(config, snapshot);
+      const verified = applied && snapshot?.projectPath === projectPath && remaining &&
+        !remaining.items.length && !remaining.errors.length;
+      const localNow = readLocalNetworkConfig(root).config;
+      const unchanged = localNow && digestValue(localNow) === digestValue(config);
+      if (verified && snapshot && unchanged) {
+        const updated = createConfigFromSnapshot(snapshot, projectPath);
         writeLocalNetworkConfig(root, updated);
-      }
-      const failed = results.length - succeeded;
-      const failureDetails = results
-        .map((result, index) =>
-          result.ok ? undefined : `${plan.items[index]?.description ?? result.type}: ${result.error ?? '未知错误'}`
-        )
-        .filter((item): item is string => Boolean(item));
-      const failureText =
-        failureDetails.length > 0
-          ? `；失败原因: ${failureDetails.slice(0, 3).join('；')}${failureDetails.length > 3 ? '…' : ''}`
-          : '';
-      const summary =
-        allOk && response.saved && !response.saveError
-          ? `已应用 ${succeeded} 项变更并保存项目`
-          : `应用完成：成功 ${succeeded}，失败 ${failed}${response.saveError ? `；保存项目失败: ${response.saveError}` : ''}${failureText}`;
-      log(`[network] ${summary}`);
-      if (networkPanel.isOpen) {
-        networkPanel.update(updated, {
-          notice: allOk && response.saved && !response.saveError ? `已实时同步到博途：${succeeded} 项变更` : undefined,
-          warning: allOk && response.saved && !response.saveError ? undefined : summary,
-          busy: undefined,
-        });
-      }
-      if (allOk && response.saved && !response.saveError) {
-        if (manual) {
-          vscode.window.showInformationMessage(summary);
-        }
+        const notice = '已验证并保存 ' + succeeded + ' 项网络变更';
+        if (networkPanel.isOpen) networkPanel.update(updated, { notice, busy: undefined, warning: undefined });
+        vscode.window.showInformationMessage(notice);
       } else {
-        vscode.window.showWarningMessage(summary);
+        const reason = response.saveError || failures[0] || (!unchanged ? '本地文件已变化' : '保存或回读未通过');
+        const warning = reason + '。已保留本地文件，请核对博途组态及保存状态。';
+        networkPanel.setState({ busy: undefined, warning });
+        vscode.window.showWarningMessage(warning);
       }
+      appendAudit(root, { tool: 'network', action: 'end', planHash,
+        outcome: verified ? 'succeeded' : 'unverified', details: { saved: response.saved, failures } });
     } catch (error) {
-      const message = `同步网络组态失败: ${formatError(error)}`;
-      log(`[network] ${message}`);
-      if (manual) {
-        vscode.window.showErrorMessage(message);
-      }
-      if (networkPanel.isOpen) {
-        networkPanel.setState({ busy: undefined, warning: message });
-      }
+      appendAudit(root, { tool: 'network', action: 'end', planHash, outcome: dispatched ? 'unknown' : 'rejected' });
+      warn('网络同步未完成，' + formatError(error));
     }
   };
 
@@ -1476,8 +1432,8 @@ export function activate(context: vscode.ExtensionContext): void {
       });
     return networkTaskQueue;
   };
-  const enqueueNetworkSync = (root: string, manual = false): Promise<void> =>
-    enqueueNetworkTask(() => syncNetworkToTia(root, manual));
+  const enqueueNetworkSync = (root: string): Promise<void> =>
+    enqueueNetworkTask(() => syncNetworkToTia(root));
 
   networkPanel.onEdit = (action: NetworkEditAction): Promise<void> => {
     const root = workspaceRoot();
@@ -1503,12 +1459,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (networkPanel.isOpen) {
         networkPanel.update(result.config, {
           warning: undefined,
-          notice: state === 'connected' ? '已更新，正在实时同步到博途…' : '已更新 network.json（未连接博途，暂未同步）',
+          notice: '已更新 network.json，点击“同步到博途”后确认写入',
           busy: undefined,
         });
-      }
-      if (state === 'connected') {
-        await syncNetworkToTia(root, false);
       }
     });
   };
@@ -1523,7 +1476,7 @@ export function activate(context: vscode.ExtensionContext): void {
         await refreshNetworkFromTia(root);
       });
     } else if (command === 'apply') {
-      await enqueueNetworkSync(root, true);
+      await enqueueNetworkSync(root);
     } else if (command === 'openConfig') {
       const config = await ensureNetworkConfig(root);
       if (config) {
@@ -1913,8 +1866,15 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       output.show(true);
       log('[io-list] 读取硬件 IO 地址与 PLC 变量表…');
+      const plc = selectedPlc;
+      const project = currentProjectPath;
       const addressResponse = await getBridge().request<{ ranges: HardwareRange[] }>('getIoAddresses');
-      const hardware = addressResponse.ranges ?? [];
+      const { ranges: hardware, unresolved } = selectHardware(addressResponse.ranges ?? [], selectedPlc, availablePlcs.length > 1);
+      if (unresolved.length) {
+        const message = '以下 IO 地址无法确定所属 PLC，已停止对账：' +
+          [...new Set(unresolved.map(r => r.devicePath.join(' > ')))].join('、');
+        throw new Error(message);
+      }
       if (!projectObjects) {
         projectObjects = await getBridge().request<ProjectObjects>('listProjectObjects');
       }
@@ -1942,8 +1902,11 @@ export function activate(context: vscode.ExtensionContext): void {
             });
           }
         } catch (error) {
-          log(`[io-list] 读取变量表 ${table.name} 失败: ${formatError(error)}`);
+          throw new Error(`读取变量表 ${table.name} 失败，${formatError(error)}`);
         }
+      }
+      if (selectedPlc !== plc || currentProjectPath !== project || state !== 'connected') {
+        throw new Error('工程或 PLC 已切换，请重新导出 IO 点表');
       }
       const result = buildIoList(hardware, tags);
       const ioDir = path.join(root, 'io');
@@ -2251,7 +2214,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('tia-automation.applyNetworkConfig', async () => {
       const root = requireWorkspace();
       if (root) {
-        await enqueueNetworkSync(root, true);
+        await enqueueNetworkSync(root);
       }
     }),
     vscode.commands.registerCommand('tia-automation.configureFileIcons', async () => {
@@ -2289,14 +2252,11 @@ export function activate(context: vscode.ExtensionContext): void {
             networkPanel.update(parsed.config, {
               notice:
                 state === 'connected'
-                  ? '已从 network.json 重新加载，正在实时同步到博途…'
+                  ? '已重新加载本地组态，点击“同步到博途”后确认写入'
                   : '已从 network.json 重新加载（未连接博途，暂未同步）',
               warning: undefined,
               busy: undefined,
             });
-          }
-          if (state === 'connected') {
-            void enqueueNetworkSync(root, false);
           }
         } else if (networkPanel.isOpen) {
           networkPanel.setState({ warning: parsed.error ?? 'network.json 解析失败' });

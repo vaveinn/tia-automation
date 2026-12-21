@@ -226,9 +226,9 @@ export function tokenizeScl(text: string, startLine = 1): SclToken[] {
       void hasBase;
       continue;
     }
-    if (/[A-Za-z_]/.test(ch)) {
+    if (/[\p{L}_]/u.test(ch)) {
       const start = i;
-      while (i < source.length && /[A-Za-z0-9_]/.test(source[i])) {
+      while (i < source.length && /[\p{L}\p{M}\p{Nd}_]/u.test(source[i])) {
         advance(1);
       }
       // Time literals such as T#500ms, T#1s_500ms.

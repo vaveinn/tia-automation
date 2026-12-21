@@ -6,6 +6,7 @@ import {
   NetworkSnapshot,
   applyEditAction,
   createConfigFromSnapshot,
+  checkNetworkTarget,
   diffNetworkConfig,
   linkKey,
   locatorKey,
@@ -813,4 +814,15 @@ test('设备卡片：操作模式与上层 IO 控制器选择', () => {
     ['disconnectIoDevice', 'deleteIoSystem', 'setInterfaceMode']
   );
   assert.match(devicePlan.items[2].description, /操作模式: IO 控制器 → IO 设备/);
+});
+
+test('网络同步绑定项目路径和基线，确认期间换工程或改组态都拒绝写入', () => {
+  const snapshot = sampleSnapshot();
+  const config = createConfigFromSnapshot(snapshot);
+  const target = snapshot.projectPath!;
+  assert.equal(checkNetworkTarget(config, snapshot, target), undefined);
+  assert.ok(checkNetworkTarget(config, snapshot, 'other.ap21'));
+  assert.ok(checkNetworkTarget(config, { ...snapshot, projectPath: 'other.ap21' }, target));
+  assert.ok(checkNetworkTarget(config, { ...snapshot, devices: [] }, target));
+  assert.ok(checkNetworkTarget({ ...config, projectPath: undefined }, snapshot, target));
 });

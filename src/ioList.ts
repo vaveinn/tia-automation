@@ -1,5 +1,7 @@
 export interface HardwareRange {
   device: string;
+  /** PLC names resolved from the address controller, including distributed IO. */
+  controllers?: string[];
   devicePath: string[];
   itemName?: string;
   slot?: number;
@@ -126,6 +128,7 @@ function overlaps<T>(items: Interval<T>[]): Array<{ left: Interval<T>; right: In
   const result: Array<{ left: Interval<T>; right: Interval<T>; start: number; length: number }> = [];
   for (let i = 0; i < sorted.length; i++) {
     for (let j = i + 1; j < sorted.length && sorted[j].start < sorted[i].end; j++) {
+      if (sorted[i].area !== sorted[j].area) continue;
       const start = Math.max(sorted[i].start, sorted[j].start);
       const end = Math.min(sorted[i].end, sorted[j].end);
       if (end > start) {
@@ -143,6 +146,21 @@ function ownerLabel(range: HardwareRange): string {
 
 function formatBit(area: 'I' | 'Q', bit: number): string {
   return `%${area}${Math.floor(bit / 8)}.${bit % 8}`;
+}
+
+export function selectHardware(hardware: HardwareRange[], plc: string, multiPlc: boolean) {
+  const ranges: HardwareRange[] = [];
+  const unresolved: HardwareRange[] = [];
+  for (const range of hardware) {
+    if (range.controllers?.length) {
+      if (range.controllers.includes(plc)) ranges.push(range);
+    } else if (!multiPlc) {
+      ranges.push(range);
+    } else if (/^(input|output)$/i.test(range.ioType)) {
+      unresolved.push(range);
+    }
+  }
+  return { ranges, unresolved };
 }
 
 export function buildIoList(hardware: HardwareRange[], tags: IoTag[]): IoListResult {

@@ -227,9 +227,17 @@ export function describeLadNetwork(network: LadNetwork): LadNetworkText {
     }
     if (lower === 'o' || lower === 'or' || lower === 'and') {
       const operands = network.operands[part.uid] ?? {};
-      const values = Object.values(operands).flat().filter((value) => value.length > 0);
+      // Numbered inputs may be driven by upstream wires, direct operands or both.
+      const prefix = part.uid + ':';
+      const inputs = new Set(Object.keys(operands).map(pin => pin.toLowerCase()));
+      for (const key of pinNet.keys()) {
+        if (key.startsWith(prefix)) inputs.add(key.slice(prefix.length));
+      }
+      const values = [...inputs].filter(pin => /^in\d*$/i.test(pin))
+        .sort((a, b) => Number(a.slice(2)) - Number(b.slice(2)))
+        .map(pin => findOperand(operands, pin) ?? evalNet(pinNet.get(prefix + pin)));
       if (values.length >= 2) {
-        return values.map((value) => `(${value})`).join(lower === 'and' ? ' AND ' : ' OR ');
+        return values.map(value => '(' + value + ')').join(lower === 'and' ? ' AND ' : ' OR ');
       }
       return inputExpr;
     }
@@ -264,10 +272,10 @@ export function describeLadNetwork(network: LadNetwork): LadNetworkText {
       findings.push(`程序段 ${network.index} 的线圈操作数为常量 ${target}`);
     }
     const raw = (part.rawName || '').toLowerCase();
-    if (raw.includes('set') || raw === 'scoil') {
-      lines.push(`SET ${target} IF ${expression}`);
-    } else if (raw.includes('reset') || raw === 'rcoil') {
+    if (raw.includes('reset') || raw === 'rcoil') {
       lines.push(`RESET ${target} IF ${expression}`);
+    } else if (raw.includes('set') || raw === 'scoil') {
+      lines.push(`SET ${target} IF ${expression}`);
     } else if (part.negated) {
       lines.push(`${target} := NOT (${expression})`);
     } else {

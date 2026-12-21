@@ -9,7 +9,7 @@ import {
   hashBlockFiles,
 } from './manifest';
 import { checkPlanStale, PreflightResult, PushPlan, runPreflight } from './preflight';
-import { ListBlocksResponse, PushSummary, RemoteMeta } from './sync';
+import { ListBlocksResponse, PushSummary, RemoteBlock, RemoteMeta } from './sync';
 
 export interface UnsettledFile {
   rel: string;
@@ -141,7 +141,9 @@ export async function pushWithApproval(deps: PushWorkflowDeps): Promise<PushWork
   const { bridge, root, manifest, log } = deps;
   const summary: PushSummary = { pushed: 0, unchanged: 0, conflicts: [], failed: [] };
   const metaResponse = await bridge.request<ListBlocksResponse>('listBlocks');
-  manifest.plc = metaResponse.plc;
+  if (metaResponse.plc !== deps.plc || (metaResponse.projectPath && metaResponse.projectPath !== deps.projectPath)) {
+    return { status: 'blocked', summary, reasons: ['当前项目或 PLC 与目标不一致，请重新连接'] };
+  }
   const remoteBlocks = metaResponse.blocks;
 
   const preflight = runPreflight({
@@ -197,8 +199,8 @@ export async function pushWithApproval(deps: PushWorkflowDeps): Promise<PushWork
     return { status: 'stale', summary, preflight, plan, reasons: [reason] };
   }
   const staleReasons = checkPlanStale(plan, {
-    projectPath: deps.projectPath,
-    plc: freshMeta.plc || deps.plc,
+    projectPath: freshMeta.projectPath ?? deps.projectPath,
+    plc: freshMeta.plc,
     remoteBlocks: freshMeta.blocks,
   });
   if (staleReasons.length > 0) {
@@ -249,7 +251,7 @@ export async function pushWithApproval(deps: PushWorkflowDeps): Promise<PushWork
 
   let response: PushResponse;
   try {
-    response = await bridge.request<PushResponse>('push', { files, save: true });
+    response = await bridge.request<PushResponse>('push', { files, save: true, projectPath: plan.projectPath, plc: plan.plc });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log(`[push] 执行结果未知: ${message}`);
@@ -274,68 +276,66 @@ export async function pushWithApproval(deps: PushWorkflowDeps): Promise<PushWork
     };
   }
 
-  summary.saveError = response.saveError;
-  // Read back the imported blocks to verify presence and consistency.
-  let readbackMeta: Map<string, RemoteMeta> | undefined;
-  try {
-    const refreshed = await bridge.request<ListBlocksResponse>('listBlocks');
-    readbackMeta = new Map<string, RemoteMeta>();
-    for (const meta of refreshed.blocks) {
-      readbackMeta.set(`${meta.groupPath.join('/')}|${meta.name}`, meta);
-    }
-  } catch (error) {
-    log(`[push] 推送后读回失败: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  const saved = response.saved === true && !response.saveError;
+  if (!saved) summary.saveError = response.saveError || '博途未确认保存项目';
   const readbackFailed: string[] = [];
-  let okCount = 0;
-  let failedCount = 0;
-  response.results.forEach((result, index) => {
-    const planned = plan.files[index];
-    if (!planned) {
-      return;
+  const countMatches = response.results.length === plan.files.length;
+  for (const [index, planned] of plan.files.entries()) {
+    const result = response.results[index];
+    if (!countMatches || !result?.ok || result.name !== planned.name ||
+        result.kind !== planned.kind || !sameGroup(result.groupPath, planned.groupPath)) {
+      summary.failed.push(planned.rel + ': ' + (result?.error || '桥接返回的写入结果与计划不匹配'));
     }
-    if (!result.ok) {
-      failedCount++;
-      summary.failed.push(`${planned.rel}: ${result.error ?? '推送失败'}`);
-      return;
+  }
+  const failedCount = summary.failed.length;
+  const writeStage = !failedCount ? 'done' : failedCount === plan.files.length ? 'failed' : 'partial';
+  const saveStage = saved ? 'done' : response.saveError ? 'failed' : 'not-done';
+  const verified: Manifest['blocks'] = {};
+  // Openness can change BOM and line endings. Do not ignore source or resource changes.
+  const normalize = (s?: string) => s?.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (saved && !failedCount) {
+    try {
+      const fresh = await bridge.request<ListBlocksResponse>('listBlocks');
+      if (fresh.plc !== plan.plc || (fresh.projectPath && fresh.projectPath !== plan.projectPath)) {
+        throw new Error('读回时目标项目或 PLC 已变化');
+      }
+      for (const [i, file] of plan.files.entries()) {
+        try {
+          const matches = (b: RemoteMeta | RemoteBlock) => b.name === file.name && sameGroup(b.groupPath, file.groupPath);
+          const meta = fresh.blocks.find(matches);
+          if (!meta || meta.consistent !== true) throw new Error('未找到一致的目标块，请在博途中核对编译状态');
+          const exported = await bridge.request<{ projectPath?: string; plc: string; blocks: RemoteBlock[] }>('exportBlocks', {
+            name: file.name, groupPath: file.groupPath,
+          });
+          const block = exported.blocks.find(matches);
+          if (exported.plc !== plan.plc || (exported.projectPath && exported.projectPath !== plan.projectPath) ||
+              !block || block.kind !== file.kind ||
+              (block.modifiedDate && block.modifiedDate !== meta.modifiedDate) ||
+              normalize(block.content) !== normalize(files[i].content) ||
+              normalize(block.resourceContent) !== normalize(files[i].resourceContent)) {
+            throw new Error(block?.error || '导出内容、格式或目标与计划不符，请核对博途生成的源文件');
+          }
+          verified[file.rel] = {
+            name: file.name, groupPath: file.groupPath, kind: file.kind, language: file.language ?? meta.language,
+            hash: file.contentHash, modifiedDate: meta.modifiedDate,
+          };
+        } catch (error) {
+          readbackFailed.push(file.rel + '：' + String(error));
+        }
+      }
+    } catch (error) {
+      readbackFailed.push('无法读回目标：' + String(error));
     }
-    okCount++;
-    const meta = readbackMeta?.get(`${planned.groupPath.join('/')}|${planned.name}`);
-    if (!readbackMeta) {
-      readbackFailed.push(`${planned.rel}：无法读回 TIA 元数据`);
-      return;
-    }
-    if (!meta) {
-      readbackFailed.push(`${planned.rel}：TIA 中未找到导入后的块`);
-      return;
-    }
-    if (meta.consistent === false) {
-      readbackFailed.push(`${planned.rel}：导入后块不一致（需编译），未更新本地清单`);
-      return;
-    }
-    manifest.blocks[planned.rel] = {
-      name: planned.name,
-      groupPath: planned.groupPath,
-      kind: planned.kind,
-      language: planned.language ?? meta.language,
-      hash: planned.contentHash,
-      modifiedDate: meta.modifiedDate,
-    };
-    summary.pushed++;
-  });
-
-  const writeStage: PushStages['write'] = okCount === plan.files.length ? 'done' : okCount > 0 ? 'partial' : 'failed';
-  const readbackStage: PushStages['readback'] =
-    !readbackMeta || readbackFailed.length === plan.files.length
-      ? readbackMeta
-        ? 'failed'
-        : 'unknown'
-      : readbackFailed.length > 0
-        ? 'partial'
-        : 'done';
-  const saveStage: PushStages['save'] = response.saveError ? 'failed' : response.saved ? 'done' : 'not-done';
+  }
+  const readbackStage = !saved || failedCount ? 'not-done' : !readbackFailed.length ? 'done'
+    : Object.keys(verified).length ? 'partial' : 'failed';
   const computedStages = stages({ write: writeStage, readback: readbackStage, save: saveStage });
-  const outcome = okCount === plan.files.length && readbackFailed.length === 0 ? 'succeeded' : okCount > 0 ? 'partial' : 'failed';
+  if (readbackStage === 'done') {
+    Object.assign(manifest.blocks, verified);
+    summary.pushed = plan.files.length;
+  }
+  const status = readbackStage === 'done' ? 'done' : writeStage === 'failed' ? 'failed' : 'partial';
+  const outcome = status === 'done' ? 'succeeded' : status;
   appendAudit(root, {
     tool: 'push',
     action: 'end',
@@ -350,12 +350,6 @@ export async function pushWithApproval(deps: PushWorkflowDeps): Promise<PushWork
       saveError: response.saveError,
     },
   });
-  const status: PushWorkflowResult['status'] =
-    okCount === plan.files.length && readbackFailed.length === 0
-      ? 'done'
-      : okCount > 0
-        ? 'partial'
-        : 'failed';
   return { status, summary, stages: computedStages, requestId, plan, preflight, readbackFailed };
 }
 

@@ -79,7 +79,7 @@ export function buildNetworkDocument(config: NetworkConfigFile, state: NetworkVi
     </div>
     <div class="actions">
       <button type="button" data-command="readFromTia" title="从博途读取当前网络组态并覆盖工作区 network.json">从博途读取</button>
-      <button type="button" class="primary" data-command="apply" title="立即将工作区网络组态同步到博途并保存（编辑时也会自动实时同步）">立即同步到博途</button>
+      <button type="button" class="primary" data-command="apply" title="预览并确认后写入博途工程">同步到博途</button>
       <button type="button" data-command="openConfig" title="在 VS Code 中打开 network/network.json">打开 network.json</button>
     </div>
   </div>
@@ -434,7 +434,7 @@ function renderTransferAreas(config: NetworkConfigFile): string {
     }
   }
   return `<section class="ta-section">
-  <header class="ta-section-head"><strong>IO 传输区</strong><span class="muted">可修改名称、类型、方向、长度与起始地址；改动会实时同步到博途</span></header>
+  <header class="ta-section-head"><strong>IO 传输区</strong><span class="muted">可修改名称、类型、方向、长度与起始地址；确认同步后写入博途</span></header>
   ${total > 0 ? groups.join('\n') : '<div class="empty">当前组态没有 IO 传输区（接口未配置传输区）</div>'}
 </section>`;
 }
@@ -1105,7 +1105,7 @@ const NETWORK_SCRIPT = `
       if (action === 'renameSubnet') {
         openModal({
           title: '重命名子网',
-          message: '请输入新的子网名称，改动会实时同步到博途。',
+          message: '请输入新的子网名称，确认同步后写入博途。',
           prompt: true,
           value: name,
           okLabel: '重命名',
@@ -1119,11 +1119,11 @@ const NETWORK_SCRIPT = `
           }
         });
       } else if (action === 'deleteSubnet') {
-        showConfirm('删除子网', '删除子网 ' + name + '？其下节点会先从子网断开，并实时同步到博途。', '删除', function () {
+        showConfirm('删除子网', '删除子网 ' + name + '？其下节点会先从子网断开，确认同步后写入博途。', '删除', function () {
           post({ type: 'networkEdit', action: { type: 'deleteSubnet', name: name } });
         });
       } else if (action === 'deleteIoSystem') {
-        showConfirm('删除 IO 系统', '删除 IO 系统 ' + name + '？改动会实时同步到博途。', '删除', function () {
+        showConfirm('删除 IO 系统', '删除 IO 系统 ' + name + '？确认同步后写入博途。', '删除', function () {
           post({ type: 'networkEdit', action: { type: 'deleteIoSystem', name: name } });
         });
       }

@@ -152,8 +152,12 @@ namespace TiaAutomation.Bridge
             {
                 case "ping":
                     return new Dictionary<string, object> { { "version", "0.0.1" } };
+                case "listProcesses":
+                    return session.ListProcesses();
+                case "attach":
+                    return session.Attach(Convert.ToInt32(GetString(parameters, "processId")));
                 case "connect":
-                    return session.Connect();
+                    return session.Connect(GetString(parameters, "projectPath"));
                 case "disconnect":
                     session.Disconnect();
                     return new Dictionary<string, object> { { "disconnected", true } };
@@ -164,12 +168,15 @@ namespace TiaAutomation.Bridge
                 case "listBlocks":
                     return session.ListBlocks();
                 case "push":
+                    session.CheckTarget(GetString(parameters, "projectPath"), GetString(parameters, "plc"));
                     return session.Push(GetList(parameters, "files"), GetBool(parameters, "save", true));
                 case "compile":
+                    session.CheckTarget(GetString(parameters, "projectPath"), GetString(parameters, "plc"));
                     return session.Compile();
                 case "getNetworkConfig":
                     return session.GetNetworkConfig();
                 case "applyNetworkPlan":
+                    session.CheckTarget(GetString(parameters, "projectPath"));
                     return session.ApplyNetworkPlan(GetList(parameters, "operations"));
                 case "listProjectObjects":
                     return session.ListProjectObjects();

@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
-import { buildIoList, parseIoAddress, toCsv } from '../src/ioList';
+import { buildIoList, selectHardware, parseIoAddress, toCsv } from '../src/ioList';
 import { buildXlsx, writeXlsx } from '../src/xlsx';
 
 test('IO 地址解析：位、字节、字、双字', () => {
@@ -60,4 +60,26 @@ test('CSV 与 XLSX 导出可写文件', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('输入与输出的数值地址相同不冲突，同一输入区仍检测重叠', () => {
+  const hardware = ['Input','Output'].map(ioType => ({
+    device: 'PLC_A', devicePath: ['PLC_A',ioType], ioType, startByte: 0, lengthBits: 8
+  }));
+  const tags = ['%I0.0','%Q0.0'].map(address => ({ table: 'IO', name: address, dataType: 'Bool', address }));
+  assert.deepEqual(buildIoList(hardware,tags).conflicts, []);
+  assert.equal(buildIoList([...hardware,hardware[0]], []).conflicts.length, 1);
+});
+
+test('多 PLC 按控制器筛选，保留分布式 IO 和同一 PLC 下的真实冲突', () => {
+  const hardware = ['A','B','A',''].map((owner, i) => ({
+    device: 'ET' + i, devicePath: ['ET' + i], controllers: owner ? [owner] : [],
+    ioType: 'Input', startByte: 0, lengthBits: 8
+  }));
+  const a = selectHardware(hardware, 'A', true);
+  assert.deepEqual(a.ranges.map(r => r.device), ['ET0','ET2']);
+  assert.equal(a.unresolved.length, 1);
+  assert.equal(buildIoList(a.ranges, []).conflicts.length, 1);
+  assert.equal(buildIoList(selectHardware(hardware, 'B', true).ranges, []).conflicts.length, 0);
+  assert.equal(selectHardware([hardware[3]], 'A', false).ranges.length, 1);
 });

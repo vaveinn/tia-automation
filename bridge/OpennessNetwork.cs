@@ -30,38 +30,13 @@ namespace TiaAutomation.Bridge
         public Dictionary<string, object> ApplyNetworkPlan(List<Dictionary<string, object>> operations)
         {
             RequireConnected();
-            var results = new List<Dictionary<string, object>>();
-            var anySucceeded = false;
-            foreach (var operation in operations ?? new List<Dictionary<string, object>>())
+            var results = operations.Select(op => new Dictionary<string, object>
             {
-                var type = GetOptionalStringLocal(operation, "type") ?? "";
-                var result = new Dictionary<string, object> { { "type", type } };
-                try
-                {
-                    ExecuteNetworkOperation(operation, type);
-                    result["ok"] = true;
-                    anySucceeded = true;
-                }
-                catch (Exception ex)
-                {
-                    result["ok"] = false;
-                    result["error"] = ex.GetBaseException().Message;
-                }
-                results.Add(result);
-            }
-
-            string saveError = null;
-            if (anySucceeded)
-            {
-                try
-                {
-                    _project.Save();
-                }
-                catch (Exception ex)
-                {
-                    saveError = ex.GetBaseException().Message;
-                }
-            }
+                { "type", GetOptionalStringLocal(op, "type") }, { "ok", false }, { "error", "组态变更未提交" }
+            }).ToList();
+            var committed = ExecuteBatch("应用网络组态", operations, results,
+                op => ExecuteNetworkOperation(op, GetOptionalStringLocal(op, "type") ?? ""));
+            var saveError = committed ? TrySaveProject() : null;
 
             Dictionary<string, object> snapshot = null;
             try
@@ -76,7 +51,7 @@ namespace TiaAutomation.Bridge
             var response = new Dictionary<string, object>
             {
                 { "results", results },
-                { "saved", anySucceeded && saveError == null },
+                { "saved", committed && saveError == null },
                 { "snapshot", snapshot }
             };
             if (saveError != null)
@@ -157,25 +132,26 @@ namespace TiaAutomation.Bridge
             };
         }
 
-        private IEnumerable<Device> EnumerateProjectDevices()
+        private IEnumerable<Device> EnumerateProjectDevices(Project project = null)
         {
-            if (_project.Devices != null)
+            project = project ?? _project;
+            if (project.Devices != null)
             {
-                foreach (Device device in _project.Devices)
+                foreach (Device device in project.Devices)
                 {
                     yield return device;
                 }
             }
-            if (_project.DeviceGroups != null)
+            if (project.DeviceGroups != null)
             {
-                foreach (Device device in EnumerateDeviceGroups(_project.DeviceGroups))
+                foreach (Device device in EnumerateDeviceGroups(project.DeviceGroups))
                 {
                     yield return device;
                 }
             }
-            if (_project.UngroupedDevicesGroup != null && _project.UngroupedDevicesGroup.Devices != null)
+            if (project.UngroupedDevicesGroup != null && project.UngroupedDevicesGroup.Devices != null)
             {
-                foreach (Device device in _project.UngroupedDevicesGroup.Devices)
+                foreach (Device device in project.UngroupedDevicesGroup.Devices)
                 {
                     yield return device;
                 }

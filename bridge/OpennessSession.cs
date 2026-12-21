@@ -25,78 +25,42 @@ namespace TiaAutomation.Bridge
         private PlcSoftware _plc;
         private bool _attached;
 
-        public Dictionary<string, object> Connect()
+        public object ListProcesses()
+        {
+            return TiaPortal.GetProcesses().Select(p => new
+            {
+                id = p.Id,
+                projectPath = p.ProjectPath?.FullName
+            }).ToArray();
+        }
+
+        public object Attach(int processId)
         {
             Disconnect();
+            var process = TiaPortal.GetProcesses().SingleOrDefault(p => p.Id == processId);
+            if (process == null) throw new BridgeException("tia_not_running", "所选博途进程已关闭");
+            _tia = process.Attach();
+            _attached = true;
+            return _tia.Projects.Select(p => p.Path.FullName).ToArray();
+        }
 
-            TiaPortal attached = null;
-            Project chosen = null;
-            List<PlcSoftware> plcs = null;
-            Exception lastError = null;
-
-            var processes = TiaPortal.GetProcesses().ToList();
-            if (processes.Count == 0)
-            {
-                throw new BridgeException("tia_not_running", "未检测到正在运行的 TIA Portal，请先在博途中打开项目");
-            }
-
-            foreach (var process in processes)
-            {
-                TiaPortal candidate = null;
-                try
-                {
-                    candidate = process.Attach();
-                    foreach (Project project in candidate.Projects)
-                    {
-                        var candidatePlcs = CollectPlcs(project);
-                        if (candidatePlcs.Count > 0)
-                        {
-                            attached = candidate;
-                            chosen = project;
-                            plcs = candidatePlcs;
-                            break;
-                        }
-                    }
-
-                    if (chosen != null)
-                    {
-                        break;
-                    }
-
-                    candidate.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    lastError = ex;
-                    if (candidate != null)
-                    {
-                        try { candidate.Dispose(); } catch { }
-                    }
-                }
-            }
-
-            if (chosen == null)
-            {
-                if (lastError != null)
-                {
-                    throw new BridgeException("attach_failed", "连接已打开的 TIA Portal 失败: " + lastError.Message);
-                }
-
-                throw new BridgeException("no_open_project", "正在运行的 TIA Portal 中没有已打开的项目，请先在博途中打开项目");
-            }
-
-            _tia = attached;
-            _project = chosen;
+        public object Connect(string projectPath)
+        {
+            var project = _tia?.Projects.SingleOrDefault(p => p.Path.FullName == projectPath);
+            if (project == null) throw new BridgeException("no_open_project", "选定的项目已关闭，请重新连接");
+            var plcs = CollectPlcs(project);
+            if (plcs.Count == 0) throw new BridgeException("no_plc", "选定的项目中未找到 PLC");
+            _project = project;
             _plcs = plcs;
             _plc = plcs[0];
-            _attached = true;
+            return new { projectPath, plcs = plcs.Select(p => p.Name).ToArray(), selectedPlc = _plc.Name };
+        }
 
-            return new Dictionary<string, object>
-            {
-                { "projectPath", chosen.Path.FullName },
-                { "plcs", plcs.Select(p => p.Name).ToList() },
-                { "selectedPlc", _plc.Name }
-            };
+        public void CheckTarget(string projectPath, string plc = null)
+        {
+            RequireConnected();
+            if (_project.Path.FullName != projectPath || (plc != null && _plc.Name != plc))
+                throw new BridgeException("target_changed", "目标项目或 PLC 已变化，请重新预检");
         }
 
         public void Disconnect()
@@ -152,6 +116,7 @@ namespace TiaAutomation.Bridge
 
             return new Dictionary<string, object>
             {
+                { "projectPath", _project.Path.FullName },
                 { "plc", _plc.Name },
                 { "blocks", blocks }
             };
@@ -165,6 +130,7 @@ namespace TiaAutomation.Bridge
             WalkBlockMetadata(_plc.BlockGroup, new List<string>(), blocks);
             return new Dictionary<string, object>
             {
+                { "projectPath", _project.Path.FullName },
                 { "plc", _plc.Name },
                 { "blocks", blocks }
             };
@@ -174,7 +140,7 @@ namespace TiaAutomation.Bridge
         {
             foreach (PlcBlock block in group.Blocks)
             {
-                var consistent = true;
+                var consistent = false;
                 try { consistent = block.IsConsistent; } catch { }
 
                 var language = GetBlockLanguage(block);
@@ -222,103 +188,101 @@ namespace TiaAutomation.Bridge
             }
         }
 
-        public Dictionary<string, object> Push(List<Dictionary<string, object>> files, bool save)
+        // A failed item must roll back earlier changes before any Project.Save().
+        private bool ExecuteBatch(string title, List<Dictionary<string, object>> items,
+            List<Dictionary<string, object>> results, Action<Dictionary<string, object>> execute)
         {
-            RequireConnected();
-
-            var results = new List<Dictionary<string, object>>();
-            var tempDir = CreateTempDir();
-            var anySucceeded = false;
-            try
+            if (items.Count == 0) return false;
+            using (var access = _tia.ExclusiveAccess(title))
+            using (var transaction = access.Transaction(_project, title))
             {
-                foreach (var file in files)
+                for (int i = 0; i < items.Count; ++i)
                 {
-                    var name = GetString(file, "name");
-                    var kind = GetString(file, "kind");
-                    var groupPath = GetGroupPath(file);
-                    var result = new Dictionary<string, object>
-                    {
-                        { "name", name },
-                        { "groupPath", groupPath },
-                        { "kind", kind }
-                    };
-
                     try
                     {
-                        var content = GetString(file, "content");
-                        var resourceContent = file.ContainsKey("resourceContent") && file["resourceContent"] != null
-                            ? file["resourceContent"].ToString()
-                            : null;
-                        var targetGroup = EnsureGroup(groupPath);
-
-                        if (kind == "scl")
-                        {
-                            var tempFile = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".scl");
-                            File.WriteAllText(tempFile, content, new UTF8Encoding(false));
-                            ImportSource(name, tempFile, targetGroup);
-                        }
-                        else if (kind == "db")
-                        {
-                            var tempFile = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".db");
-                            File.WriteAllText(tempFile, content, new UTF8Encoding(false));
-                            ImportSource(name, tempFile, targetGroup);
-                        }
-                        else if (kind == "xml")
-                        {
-                            var tempFile = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".xml");
-                            File.WriteAllText(tempFile, content, new UTF8Encoding(false));
-                            targetGroup.Blocks.Import(new FileInfo(tempFile), ImportOptions.Override);
-                        }
-                        else if (kind == "sd")
-                        {
-                            ImportDocuments(targetGroup, content, resourceContent, tempDir);
-                        }
-                        else
-                        {
-                            throw new BridgeException("unsupported_kind", "不支持的文件类型: " + kind);
-                        }
-
-                        result["ok"] = true;
-                        anySucceeded = true;
+                        execute(items[i]);
                     }
                     catch (Exception ex)
                     {
-                        result["ok"] = false;
-                        result["error"] = ex.Message;
+                        results[i]["error"] = ex.GetBaseException().Message;
+                        return false;
                     }
-
-                    results.Add(result);
                 }
+                if (!transaction.CanCommit || access.IsCancellationRequested) return false;
+                transaction.CommitOnDispose();
+            }
+            foreach (var result in results)
+            {
+                result["ok"] = true;
+                result.Remove("error");
+            }
+            return true;
+        }
+
+        private string TrySaveProject()
+        {
+            try { _project.Save(); return null; }
+            catch (Exception ex) { return ex.GetBaseException().Message; }
+        }
+
+        public object Push(List<Dictionary<string, object>> files, bool save)
+        {
+            RequireConnected();
+            var results = files.Select(file => new Dictionary<string, object>
+            {
+                { "name", GetString(file, "name") }, { "groupPath", GetGroupPath(file) },
+                { "kind", GetString(file, "kind") }, { "ok", false }, { "error", "批量导入未提交" }
+            }).ToList();
+            var tempDir = CreateTempDir();
+            try
+            {
+                var committed = ExecuteBatch("导入程序块", files, results, file => ImportFile(file, tempDir));
+                var saveError = save && committed ? TrySaveProject() : null;
+                return new { results, saved = save && committed && saveError == null, saveError };
             }
             finally
             {
                 TryDeleteDir(tempDir);
             }
+        }
 
-            string saveError = null;
-            if (save && anySucceeded)
+        private void ImportFile(Dictionary<string, object> file, string tempDir)
+        {
+            var name = GetString(file, "name");
+            var kind = GetString(file, "kind");
+            var groupPath = GetGroupPath(file);
+            var content = GetString(file, "content");
+            var resourceContent = file.ContainsKey("resourceContent") && file["resourceContent"] != null
+                ? file["resourceContent"].ToString()
+                : null;
+            var targetGroup = EnsureGroup(groupPath);
+
+            if (kind == "scl")
             {
-                try
-                {
-                    _project.Save();
-                }
-                catch (Exception ex)
-                {
-                    saveError = ex.Message;
-                }
+                var tempFile = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".scl");
+                File.WriteAllText(tempFile, content, new UTF8Encoding(false));
+                ImportSource(name, tempFile, targetGroup);
             }
-
-            var response = new Dictionary<string, object>
+            else if (kind == "db")
             {
-                { "results", results },
-                { "saved", save && anySucceeded && saveError == null }
-            };
-            if (saveError != null)
-            {
-                response["saveError"] = saveError;
+                var tempFile = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".db");
+                File.WriteAllText(tempFile, content, new UTF8Encoding(false));
+                ImportSource(name, tempFile, targetGroup);
             }
-
-            return response;
+            else if (kind == "xml")
+            {
+                var tempFile = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".xml");
+                File.WriteAllText(tempFile, content, new UTF8Encoding(false));
+                targetGroup.Blocks.Import(new FileInfo(tempFile), ImportOptions.Override);
+            }
+            else if (kind == "sd")
+            {
+                ImportDocuments(targetGroup, content, resourceContent, tempDir);
+            }
+            else
+            {
+                throw new BridgeException("unsupported_kind", "不支持的文件类型: " + kind);
+            }
         }
 
         public Dictionary<string, object> Compile()
@@ -584,10 +548,10 @@ namespace TiaAutomation.Bridge
             }
         }
 
-        private static List<PlcSoftware> CollectPlcs(Project project)
+        private List<PlcSoftware> CollectPlcs(Project project)
         {
             var plcs = new List<PlcSoftware>();
-            foreach (Device device in project.Devices)
+            foreach (Device device in EnumerateProjectDevices(project))
             {
                 CollectPlcsFromItems(device.DeviceItems, plcs);
             }

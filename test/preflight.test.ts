@@ -108,6 +108,9 @@ test('推送工作流：批准后执行、读回、写清单并记录审计链',
         if (method === 'listBlocks') {
           return { plc: 'PLC_1', blocks: remoteBlocks };
         }
+        if (method === 'exportBlocks') {
+          return { plc: 'PLC_1', blocks: remoteBlocks.map(b => ({ ...b, kind: 'scl', content: VALID_SCL })) };
+        }
         if (method === 'push') {
           pushCalls++;
           const files = params.files as Array<{ name: string; groupPath: string[] }>;
@@ -259,3 +262,72 @@ test('推送工作流：执行中断记为结果未知且不自动重试，可�
     assert.equal(readUnsettled(root)[0].settled?.outcome, 'applied');
   });
 });
+
+for (const scenario of ['saveError', 'unsaved', 'wrongContent', 'wrongTarget', 'missingResult', 'wrongResult', 'wrongFormat'] as const) {
+  test('写入未验证时保留旧清单：' + scenario, async () => {
+    await workspace(async (root, manifest) => {
+      const rel = 'blocks/Util.scl';
+      writeBlock(root, rel, VALID_SCL);
+      let written = false;
+      const meta = { name: 'Util', groupPath: [], language: 'SCL', modifiedDate: '2026-01-01', consistent: true };
+      const bridge = {
+        request: async (method: string) => {
+          if (method === 'listBlocks') return { plc: 'PLC_1', blocks: written ? [meta] : [] };
+          if (method === 'push') {
+            written = true;
+            return {
+              results: scenario === 'missingResult' ? [] : [{ ...meta, name: scenario === 'wrongResult' ? 'Other' : 'Util', kind: 'scl', ok: true }],
+              saved: !['saveError', 'unsaved'].includes(scenario),
+              saveError: scenario === 'saveError' ? 'disk full' : undefined,
+            };
+          }
+          if (method === 'exportBlocks') return {
+            plc: scenario === 'wrongTarget' ? 'PLC_2' : 'PLC_1',
+            blocks: [{ ...meta, kind: scenario === 'wrongFormat' ? 'xml' : 'scl',
+              content: scenario === 'wrongContent' ? VALID_SCL.replace('TRUE', 'FALSE') : VALID_SCL }],
+          };
+          throw new Error(method);
+        },
+      } as unknown as BridgeClient;
+      const deps = { bridge, root, manifest, projectPath: manifest.projectPath, plc: manifest.plc, log: () => {}, approve: async () => true };
+      const result = await pushWithApproval(deps);
+      assert.notEqual(result.status, 'done');
+      assert.equal(result.summary.pushed, 0);
+      assert.equal(manifest.blocks[rel], undefined);
+      assert.equal((await pushWithApproval(deps)).status, 'blocked');
+    });
+  });
+}
+
+for (const changed of [false, true]) {
+  test(changed ? 'SD 资源读回不一致时整批保留原清单' : '回读允许 BOM 和换行差异', async () => {
+    await workspace(async (root, manifest) => {
+      const dcl = '{ S7_PreferredLanguage := "LAD" }\nFUNCTION "NewLad" : Void\nNETWORK\nEND_NETWORK\nEND_FUNCTION\n';
+      const res = 'MultiLingualTexts:\n  - id: MLC_1\n    zh-CN: 标题\n';
+      writeBlock(root, 'blocks/Util.scl', VALID_SCL);
+      writeBlock(root, 'blocks/NewLad.s7dcl', dcl);
+      writeBlock(root, 'blocks/NewLad.s7res', res);
+      const blocks = [
+        { name: 'NewLad', language: 'LAD', kind: 'sd', content: dcl, resourceContent: changed ? res + 'x' : res },
+        { name: 'Util', language: 'SCL', kind: 'scl', content: '\uFEFF' + VALID_SCL.replaceAll('\n', '\r\n') },
+      ].map(block => ({ ...block, groupPath: [], consistent: true, modifiedDate: 'm1' }));
+      let written = false;
+      const bridge = {
+        request: async (method: string, params: { files: object[] }) => {
+          if (method === 'listBlocks') return { plc: 'PLC_1', blocks: written ? blocks : [] };
+          if (method === 'push') {
+            written = true;
+            return { saved: true, results: params.files.map(file => ({ ...file, ok: true })) };
+          }
+          if (method === 'exportBlocks') return { plc: 'PLC_1', blocks };
+          throw new Error(method);
+        },
+      } as unknown as BridgeClient;
+      const result = await pushWithApproval({
+        bridge, root, manifest, projectPath: manifest.projectPath, plc: manifest.plc, log: () => {}, approve: async () => true,
+      });
+      assert.equal(result.status, changed ? 'partial' : 'done');
+      assert.equal(Object.keys(manifest.blocks).length, changed ? 0 : 2);
+    });
+  });
+}
